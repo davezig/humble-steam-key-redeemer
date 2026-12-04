@@ -253,3 +253,103 @@ def test_humble_cookie_cdp_roundtrip(tmp_path):
     cf = next(c for c in restored if c["name"] == "cf_clearance")
     assert cf["expires"] == 1900000000.0
 
+
+def test_parse_library_results_strips_rsc_undefined_and_adds_url():
+    raw_results = [
+        {
+            "id": "ent-99",
+            "itemType": "content-entitlement",
+            "productEntitlementId": "prod-99",
+            "title": "Kingdom: Classic",
+            "subTitle": "$undefined",
+            "entitlements": {
+                "keys": [
+                    {
+                        "id": "k99",
+                        "title": "Kingdom: Classic",
+                        "type": "steam",
+                        "redeemedAt": "$undefined",
+                        "unavailableAfter": "$undefined",
+                    }
+                ]
+            },
+        }
+    ]
+    parsed = hskr.parse_library_results(raw_results)
+    assert len(parsed) == 1
+    assert parsed[0]["bundle_name"] == "Kingdom: Classic"
+    assert parsed[0]["is_revealed"] is False
+    assert parsed[0]["humble_url"] == "https://www.humblebundle.com/home/library/content/ent-99"
+
+
+def test_parse_args_limit():
+    args = hskr.parse_args(["--mode", "2", "--limit", "1"])
+    assert args.mode == "2"
+    assert args.limit == 1
+    with pytest.raises(SystemExit):
+        hskr.parse_args(["--limit", "0"])
+
+
+def test_export_mode_streams_and_respects_limit(tmp_path, monkeypatch):
+    out_csv = tmp_path / "export.csv"
+    answers = iter(["y", "n", "y", "y", "y", "n"])  # steam only, no revealed, yes unrevealed, reveal y+y, no steam check
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+    monkeypatch.setattr(hskr, "cls", lambda: None)
+
+    revealed_ids = []
+
+    def fake_redeem(_driver, tpk):
+        revealed_ids.append(tpk["key_id"])
+        return "AAAAA-BBBBB-CCCCC"
+
+    monkeypatch.setattr(hskr, "redeem_humble_key", fake_redeem)
+
+    keys = [
+        {
+            "key_id": "k-expired",
+            "human_name": "Expired Playtest",
+            "bundle_name": "Choice",
+            "key_type": "steam",
+            "key_type_human_name": "steam",
+            "is_revealed": False,
+            "is_gift": False,
+            "is_expired": True,
+            "out_of_stock": False,
+            "humble_url": "https://www.humblebundle.com/home/library/content/c0",
+        },
+        {
+            "key_id": "k-first",
+            "human_name": "First Active Game",
+            "bundle_name": "Choice",
+            "key_type": "steam",
+            "key_type_human_name": "steam",
+            "is_revealed": False,
+            "is_gift": False,
+            "is_expired": False,
+            "out_of_stock": False,
+            "humble_url": "https://www.humblebundle.com/home/library/content/c1",
+        },
+        {
+            "key_id": "k-second",
+            "human_name": "Second Active Game",
+            "bundle_name": "Choice",
+            "key_type": "steam",
+            "key_type_human_name": "steam",
+            "is_revealed": False,
+            "is_gift": False,
+            "is_expired": False,
+            "out_of_stock": False,
+            "humble_url": "https://www.humblebundle.com/home/library/content/c2",
+        },
+    ]
+
+    hskr.export_mode(MagicMock(), keys, dry_run=False, limit=1, reveal_delay=0, output_filename=str(out_csv))
+
+    # Should skip expired for reveal, reveal ONLY k-first, and stop before k-second
+    assert revealed_ids == ["k-first"]
+    text = out_csv.read_text(encoding="utf-8-sig")
+    assert "First Active Game" in text
+    assert "AAAAA-BBBBB-CCCCC" in text
+    assert "Second Active Game" not in text
+
+

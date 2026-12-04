@@ -32,6 +32,7 @@ FALLBACK_FILTER_ACTION_ID = "60032d982a1eceaea2e3ca4b70a74d91997cfad81a"
 FALLBACK_REDEEM_ACTION_ID = "70086cdca5e5e99131c37eb240d64043531a778608"
 LIBRARY_PAGE_SIZE = 200
 LIBRARY_MAX_PAGES = 200
+REVEAL_DELAY_SECONDS = 1.0
 
 # Steam endpoints
 STEAM_KEYS_PAGE = "https://store.steampowered.com/account/registerkey"
@@ -330,6 +331,13 @@ def _find_key_formatted(node, key_id=None):
     return ""
 
 
+def _clean_rsc_str(val):
+    if not val or not isinstance(val, str):
+        return ""
+    cleaned = val.strip()
+    return "" if cleaned == "$undefined" else cleaned
+
+
 def parse_library_results(results, now_utc=None):
     """Normalize filterUserLibrary results into a flat list of key dicts."""
     now_utc = now_utc or datetime.now(timezone.utc)
@@ -341,9 +349,9 @@ def parse_library_results(results, now_utc=None):
             continue
         if item.get("itemType") != "content-entitlement":
             continue
-        content_id = item.get("id") or ""
-        product_id = item.get("productEntitlementId") or content_id
-        bundle_name = item.get("subTitle") or item.get("title") or ""
+        content_id = _clean_rsc_str(item.get("id"))
+        product_id = _clean_rsc_str(item.get("productEntitlementId")) or content_id
+        bundle_name = _clean_rsc_str(item.get("subTitle")) or _clean_rsc_str(item.get("title"))
         entitlements = item.get("entitlements") or {}
         raw_keys = entitlements.get("keys") or []
         if not isinstance(raw_keys, list):
@@ -352,28 +360,34 @@ def parse_library_results(results, now_utc=None):
         for raw_key in raw_keys:
             if not isinstance(raw_key, dict):
                 continue
-            key_id = raw_key.get("id") or ""
+            key_id = _clean_rsc_str(raw_key.get("id"))
             if key_id and key_id in seen_key_ids:
                 continue
             if key_id:
                 seen_key_ids.add(key_id)
 
-            key_type_raw = raw_key.get("type") or ""
-            key_type = key_type_raw.strip().lower()
-            key_integration_id = raw_key.get("keyIntegrationId") or key_type
-            human_name = (raw_key.get("title") or item.get("title") or "Unknown").strip()
-            is_gift = (raw_key.get("giftStatus") or "").strip().lower() == "gifted"
+            key_type_raw = _clean_rsc_str(raw_key.get("type"))
+            key_type = key_type_raw.lower()
+            key_integration_id = _clean_rsc_str(raw_key.get("keyIntegrationId")) or key_type
+            human_name = _clean_rsc_str(raw_key.get("title")) or _clean_rsc_str(item.get("title")) or "Unknown"
+            is_gift = _clean_rsc_str(raw_key.get("giftStatus")).lower() == "gifted"
             redeemed_at = raw_key.get("redeemedAt")
+            if redeemed_at == "$undefined":
+                redeemed_at = None
             redemption_data = raw_key.get("redemptionData") or {}
-            key_formatted = (redemption_data.get("keyFormatted") or "").strip()
+            key_formatted = _clean_rsc_str(redemption_data.get("keyFormatted"))
             is_revealed = bool(key_formatted) or bool(redeemed_at)
-            expired_flag = bool(raw_key.get("expired")) or is_past_iso(raw_key.get("unavailableAfter"), now_utc)
+            unavailable_after = raw_key.get("unavailableAfter")
+            if unavailable_after == "$undefined":
+                unavailable_after = None
+            expired_flag = bool(raw_key.get("expired")) or is_past_iso(unavailable_after, now_utc)
             is_expired = expired_flag and not is_revealed and not is_gift
             out_of_stock = bool(raw_key.get("outOfStock"))
 
             entry = {
                 "gamekey": product_id,
                 "content_id": content_id,
+                "humble_url": (HUMBLE_CONTENT_URL + content_id) if content_id else "",
                 "key_id": key_id,
                 "machine_name": key_id or human_name,
                 "key_type": key_type,
@@ -387,7 +401,7 @@ def parse_library_results(results, now_utc=None):
                 "out_of_stock": out_of_stock,
                 "is_revealed": is_revealed,
                 "redeemed_at": redeemed_at,
-                "unavailable_after": raw_key.get("unavailableAfter"),
+                "unavailable_after": unavailable_after,
                 "redeemable": raw_key.get("redeemable", True),
             }
             if key_formatted:
@@ -1239,7 +1253,7 @@ def prompt_mode():
 # Modes: Auto-Redeem (Mode 1) & Export (Mode 2)
 # ---------------------------------------------------------------------------
 
-def redeem_steam_keys(driver, humble_keys, dry_run=False):
+def redeem_steam_keys(driver, humble_keys, dry_run=False, limit=None):
     session = steam_login(driver)
 
     print("Successfully signed in on Steam.")
@@ -1285,6 +1299,10 @@ def redeem_steam_keys(driver, humble_keys, dry_run=False):
         unowned_games = unowned_games + prompt_skipped(skipped_games)
         print(f"{len(unowned_games)} keys will be attempted.")
         unowned_games = sorted(unowned_games, key=lambda g: humble_keys.index(g))
+
+    if limit is not None and len(unowned_games) > limit:
+        print(f"Limiting to first {limit} unowned key(s) (--limit {limit}).")
+        unowned_games = unowned_games[:limit]
 
     if dry_run:
         print("\n[DRY RUN] Would process the following unowned Steam keys (no keys revealed or redeemed):")
@@ -1340,7 +1358,19 @@ def redeem_steam_keys(driver, humble_keys, dry_run=False):
         write_key(code, key)
 
 
-def export_mode(driver, all_keys, dry_run=False):
+def _format_csv_row(key, headers):
+    row = []
+    for col in headers:
+        val = key.get(col)
+        if val is not None:
+            safe = str(val).replace('"', '""')
+            row.append(f'"{safe}"')
+        else:
+            row.append("")
+    return ",".join(row) + "\n"
+
+
+def export_mode(driver, all_keys, dry_run=False, limit=None, reveal_delay=REVEAL_DELAY_SECONDS, output_filename=None):
     cls()
     export_key_headers = [
         "human_name",
@@ -1350,6 +1380,7 @@ def export_mode(driver, all_keys, dry_run=False):
         "key_type_human_name",
         "is_expired",
         "steam_ownership",
+        "humble_url",
     ]
 
     owned_app_details = None
@@ -1364,59 +1395,100 @@ def export_mode(driver, all_keys, dry_run=False):
         print("That leaves 0 keys...")
         return
     if export_unrevealed and not dry_run:
+        limit_note = f" (capped at {limit} by --limit)" if limit is not None else ""
         reveal_unrevealed = prompt_yes_no(
-            "Reveal all unrevealed keys? (This removes your ability to create gift links for them)"
+            f"Reveal unrevealed keys{limit_note}? (This removes your ability to create gift links for them)"
         )
         if reveal_unrevealed:
             extra = "Steam " if export_steam_only else ""
+            scope = f"up to {limit} unrevealed {extra}" if limit is not None else f"ALL {extra}"
             confirm_reveal = prompt_yes_no(
-                f"Please CONFIRM that you would like ALL {extra}keys on Humble to be revealed; this can't be undone."
+                f"Please CONFIRM that you would like {scope}keys on Humble to be revealed; this can't be undone."
             )
     if prompt_yes_no("Would you like to sign into Steam to detect ownership on the export data?"):
         steam_session = steam_login(driver)
         owned_app_details = get_owned_apps(steam_session)
         normalized_owned = {normalize_title(name): aid for aid, name in owned_app_details.items()}
 
-    candidates = [
-        k for k in all_keys
-        if (not export_steam_only or k.get("key_type") == "steam")
-    ]
-
-    exported = []
-    for tpk in candidates:
-        revealed = bool(tpk.get("is_revealed"))
-        should_export = (export_revealed and revealed) or (export_unrevealed and not revealed)
-        if not should_export:
+    to_export = []
+    for k in all_keys:
+        if export_steam_only and k.get("key_type") != "steam":
             continue
+        revealed = bool(k.get("is_revealed"))
+        if (export_revealed and revealed) or (export_unrevealed and not revealed):
+            to_export.append(k)
 
-        if export_unrevealed and confirm_reveal and not revealed and not tpk.get("is_gift") and not tpk.get("is_expired"):
-            tpk["redeemed_key_val"] = redeem_humble_key(driver, tpk)
-        elif revealed and not tpk.get("redeemed_key_val"):
-            tpk["redeemed_key_val"] = fetch_revealed_key_from_content_page(driver, tpk)
+    if limit is not None and not confirm_reveal and len(to_export) > limit:
+        print(f"Limiting export to first {limit} key(s) (--limit {limit}).")
+        to_export = to_export[:limit]
 
-        if owned_app_details is not None and tpk.get("key_type") == "steam":
-            best = match_ownership(
-                owned_app_details, tpk, False, normalized_owned=normalized_owned
-            )
-            tpk["steam_ownership"] = best[1] is not None and best[1] in owned_app_details
+    filename = output_filename or f"humble_export_{time.strftime('%Y%m%d-%H%M%S')}.csv"
+    exported_count = 0
+    revealed_count = 0
+    reveal_attempts = 0
+    total_to_reveal = sum(
+        1 for k in to_export
+        if confirm_reveal
+        and not k.get("is_revealed")
+        and not k.get("is_gift")
+        and not k.get("is_expired")
+        and not k.get("out_of_stock")
+    )
+    if confirm_reveal and limit is not None:
+        total_to_reveal = min(total_to_reveal, limit)
 
-        exported.append(tpk)
-
-    ts = time.strftime("%Y%m%d-%H%M%S")
-    filename = f"humble_export_{ts}.csv"
     with open(filename, "w", encoding="utf-8-sig") as fh:
         fh.write(",".join(export_key_headers) + "\n")
-        for key in exported:
-            row = []
-            for col in export_key_headers:
-                val = key.get(col)
-                if val is not None:
-                    safe = str(val).replace('"', '""')
-                    row.append(f'"{safe}"')
+        fh.flush()
+
+        for tpk in to_export:
+            revealed = bool(tpk.get("is_revealed"))
+            can_reveal = (
+                export_unrevealed
+                and confirm_reveal
+                and not revealed
+                and not tpk.get("is_gift")
+                and not tpk.get("is_expired")
+                and not tpk.get("out_of_stock")
+            )
+
+            if confirm_reveal and limit is not None and reveal_attempts >= limit:
+                break
+
+            if can_reveal:
+                if reveal_attempts > 0 and reveal_delay > 0:
+                    time.sleep(reveal_delay)
+                reveal_attempts += 1
+                print(
+                    f"[{reveal_attempts}/{max(total_to_reveal, 1)}] Revealing: {tpk['human_name']}...",
+                    end=" ",
+                    flush=True,
+                )
+                key_val = redeem_humble_key(driver, tpk)
+                if key_val:
+                    tpk["redeemed_key_val"] = key_val
+                    tpk["is_revealed"] = True
+                    revealed_count += 1
+                    print("OK")
                 else:
-                    row.append("")
-            fh.write(",".join(row) + "\n")
-    print(f"Exported {len(exported)} keys to {filename}")
+                    print("FAILED")
+            elif revealed and not tpk.get("redeemed_key_val"):
+                tpk["redeemed_key_val"] = fetch_revealed_key_from_content_page(driver, tpk)
+
+            if owned_app_details is not None and tpk.get("key_type") == "steam":
+                best = match_ownership(
+                    owned_app_details, tpk, False, normalized_owned=normalized_owned
+                )
+                tpk["steam_ownership"] = best[1] is not None and best[1] in owned_app_details
+
+            fh.write(_format_csv_row(tpk, export_key_headers))
+            fh.flush()
+            exported_count += 1
+
+    if confirm_reveal:
+        print(f"Exported {exported_count} key(s) ({revealed_count} newly revealed) to {filename}")
+    else:
+        print(f"Exported {exported_count} key(s) to {filename}")
 
 
 def filter_previously_processed(steam_keys):
@@ -1474,7 +1546,16 @@ def parse_args(argv=None):
         default=None,
         help="Skip the menu and run mode 1 (Auto-Redeem), 2 (Export), or 3 (Choice).",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Limit how many keys are revealed (Mode 2) or attempted on Steam (Mode 1). Useful for testing 1 key first.",
+    )
+    args = parser.parse_args(argv)
+    if args.limit is not None and args.limit <= 0:
+        parser.error("--limit must be a positive integer")
+    return args
 
 
 def main(argv=None):
@@ -1491,7 +1572,7 @@ def main(argv=None):
 
         desired_mode = args.mode or prompt_mode()
         if desired_mode == "2":
-            export_mode(driver, all_keys, dry_run=args.dry_run)
+            export_mode(driver, all_keys, dry_run=args.dry_run, limit=args.limit)
             return
         if desired_mode == "3":
             print(
@@ -1549,7 +1630,7 @@ def main(argv=None):
             print("No keys selected to process.")
             return
 
-        redeem_steam_keys(driver, target_keys, dry_run=args.dry_run)
+        redeem_steam_keys(driver, target_keys, dry_run=args.dry_run, limit=args.limit)
     finally:
         for fh in files.values():
             try:
